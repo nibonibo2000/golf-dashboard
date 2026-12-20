@@ -483,11 +483,232 @@ function week48(){
   const base=dateShift(today(),-((new Date(today()+'T12:00:00').getDay()+6)%7)+weekOffset*7);
   return Array.from({length:7},(_,i)=>dateShift(base,i));
 }
+
+function parseHabit48(raw) {
+  const text=raw.trim(), fenced=text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  let entries;
+  if(fenced||text.startsWith('{')||text.startsWith('[')){
+    const obj=JSON.parse(fenced?fenced[1]:text);
+    if(!obj?.days||typeof obj.days!=='object'||Array.isArray(obj.days))throw Error('日別計画を days に含むJSONを貼り付けてください。');
+    entries=Object.entries(obj.days);
+  }else{
+    const days=new Map();
+    let date;
+    for(const line of text.split(/\r?\n/)){
+      const value=line.trim();
+      if(!value)continue;
+      const heading=value.match(/^(?:#{1,6}\s+)?(\d{4}-\d{2}-\d{2})(?:[：:]|\s*[（(][月火水木金土日](?:曜(?:日)?)?[）)])?$/);
+      if(heading){
+        date=heading[1];
+        if(days.has(date))throw Error(date+' の見出しが重複しています。');
+        days.set(date,[]);
+      }else{
+        if(!date)throw Error('各日の先頭に YYYY-MM-DD を書いてください。');
+        days.get(date).push(value.replace(/^[-*・]\s*/,''));
+      }
+    }
+    entries=[...days];
+  }
+  if(!entries.length)throw Error('計画の日付がありません。');
+  for(const [date,items] of entries){
+    if(!validDate(date)||!Array.isArray(items)||!items.length||items.some(x=>typeof x!=='string'||!x.trim()||/[\u0000-\u001f\u007f]/.test(x)))
+      throw Error(date+' の日付とメニューを確認してください。各日付に1項目以上必要です。');
+  }
+  return entries.sort(([a],[b])=>a.localeCompare(b)).map(([date,items])=>[date,items.map(x=>x.trim()).join('\n')]);
+}
+
+let habitPreview48=null,habitNotice48='';
+function previewHabit48(){
+  const raw=val('habitPlanInput'),box=$('habitPlanResult');
+  habitPreview48=null;
+  box.replaceChildren();
+  try{
+    const changes=parseHabit48(raw).map(([date,after])=>({date,after,before:s.daily[date]??null})).filter(x=>x.before!==x.after);
+    if(!changes.length){box.textContent='すべて登録済みです。';return;}
+    habitPreview48={raw,changes};
+    box.innerHTML=`<p>${changes.length}日分を反映します。すでに日別メニューがある日は置き換えます。</p>`+
+      changes.map(({date,before,after})=>`<details ${changes.length===1?'open':''}><summary>${esc(date)} ${before===null?'追加':'更新'}</summary>`+
+        (before===null?'':`<p><strong>変更前</strong></p><p class="preserve48">${esc(before)}</p>`)+
+        `<p><strong>反映する内容</strong></p><p class="preserve48">${esc(after)}</p></details>`).join('')+
+      habitMailOption()+btn('この内容をスケジュールに反映','saveHabit48()');
+  }catch(e){box.textContent=e instanceof SyntaxError?'JSONの形式を確認してください。':e.message;}
+}
+function saveHabit48(){
+  if(!habitPreview48||habitPreview48.raw!==val('habitPlanInput')){
+    $('habitPlanResult').textContent='内容が変更されたため、もう一度確認してください。';
+    return;
+  }
+  const {changes}=habitPreview48;
+  const sendEmail=productionLocation()&&$('habitAutoMail')?.checked;
+  const previous={selected,weekOffset};
+  const saved=commit47(()=>{
+    if(changes.some(x=>(s.daily[x.date]??null)!==x.before))throw Error('日別計画が更新されました。もう一度確認してください。');
+    const at=new Date().toISOString();
+    for(const {date,before,after} of changes){
+      s.daily[date]=after;
+      arr47('plans').push({date,at,before,after,reason:'週間計画の取り込み'});
+    }
+    selected=changes[0].date;
+    weekOffset+=Math.floor((Date.parse(selected)-Date.parse(week48()[0]))/(7*864e5));
+    habitNotice48=`${changes.length}日分を反映しました。`;
+  });
+  if(saved){
+    habitPreview48=null;
+    if(sendEmail){
+      const dates=changes.map(x=>x.date).filter(date=>date>=today());
+      void sendHabitCalendar(calendarCandidates48(dates,false));
+    }
+  }
+  else{({selected,weekOffset}=previous);habitNotice48='';}
+}
+
+function calendarCandidates48(dates=week48(),includeMoved=true){
+  const movedIds=new Set(items48('moves').map(row=>row.id));
+  return dates.filter(date=>date>=today()).flatMap(date=>
+    menuRows48(date).filter(row=>
+      (movedIds.has(row.id)?includeMoved:Object.hasOwn(s.daily,date))&&
+      row.category&&!['完了','延期','休養'].includes(row.status)
+    ).map(row=>({...row,date}))
+  );
+}
+function calendarStamp48(date){
+  return date.toISOString().replace(/[-:]|\.\d{3}/g,'');
+}
+function calendarTimes48(date,title){
+  const clock=title.match(/^(?:(?:朝|昼|夕方|夜)\s*)?([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d)(?:\s*[〜～~–-]\s*([01]?\d|2[0-3])[:：]([0-5]\d)(?!\d))?(?=\s|[：:、（(]|$)/);
+  if(!clock)return ['DTSTART;VALUE=DATE:'+date.replaceAll('-',''),'DTEND;VALUE=DATE:'+dateShift(date,1).replaceAll('-','')];
+  const stamp=(day,time)=>calendarStamp48(new Date(`${day}T${time}:00+09:00`));
+  const start=`${clock[1].padStart(2,'0')}:${clock[2]}`,fields=['DTSTART:'+stamp(date,start)];
+  if(clock[3]){
+    const end=`${clock[3].padStart(2,'0')}:${clock[4]}`;
+    if(end!==start)fields.push('DTEND:'+stamp(end<start?dateShift(date,1):date,end));
+  }
+  return fields;
+}
+const eventKey48=event=>JSON.stringify([event.date,event.id]);
+const calendarEscape48=text=>text.replace(/\\/g,'\\\\').replace(/\r\n|\r|\n/g,'\\n').replace(/,/g,'\\,').replace(/;/g,'\\;');
+function calendarFold48(line){
+  const encoder=new TextEncoder();
+  let result='',size=0;
+  for(const char of line){
+    const bytes=encoder.encode(char).length;
+    if(size+bytes>75){result+='\r\n ';size=1;}
+    result+=char;size+=bytes;
+  }
+  return result;
+}
+async function habitCalendar48(events,createdAt=new Date()){
+  const stamp=calendarStamp48(createdAt),encoder=new TextEncoder();
+  const lines=['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Golf Dashboard//Weekly Training//JA','CALSCALE:GREGORIAN'];
+  for(const event of events){
+    const digest=await crypto.subtle.digest('SHA-256',encoder.encode(eventKey48(event)));
+    const uid=Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+    lines.push('BEGIN:VEVENT','UID:'+uid+'@golf-dashboard','DTSTAMP:'+stamp,
+      ...calendarTimes48(event.date,event.t),'SUMMARY:'+calendarEscape48(event.t),'END:VEVENT');
+  }
+  return [...lines,'END:VCALENDAR'].map(calendarFold48).join('\r\n')+'\r\n';
+}
+async function exportHabit48(){
+  const status=$('habitCalendarStatus'),button=$('habitCalendarButton');
+  const events=selectedCalendarEvents();
+  if(!events.length){status.textContent='書き出す予定を選んでください。';return;}
+  button.disabled=true;
+  try{
+    const contents=await habitCalendar48(events);
+    const url=URL.createObjectURL(new Blob([contents],{type:'text/calendar;charset=utf-8'}));
+    const link=document.createElement('a');
+    link.href=url;link.download=`golf-plan-${events[0].date}.ics`;
+    document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    status.textContent=`${events.length}件のカレンダーファイルを作成しました。`;
+  }catch{status.textContent='カレンダーファイルを作成できませんでした。ページを開き直してお試しください。';}
+  finally{button.disabled=false;}
+}
+
+
+let habitMailBusy=false;
+function habitMailOption(){
+  if(!productionLocation())return '';
+  return '<label class="task"><input id="habitAutoMail" type="checkbox"><span>反映後、対象日（今日以降）の予定をログイン用メールへ送る</span></label>'+
+    '<p class="muted">選んだ場合は、反映した日の未完了の予定を添付ファイルとしてメール送信します。</p>';
+}
+function selectedCalendarEvents(){
+  const keys=new Set([...$('habitCalendarRows').querySelectorAll('input:checked')].map(x=>x.value));
+  return calendarCandidates48().filter(event=>keys.has(eventKey48(event)));
+}
+async function sendHabitCalendar(events){
+  const status=$('habitMailStatus');
+  if(!status||!productionLocation()||habitMailBusy)return;
+  if(!events.length){status.textContent='送信する予定がありません。';return;}
+  if(events.length>150||events.some(x=>x.t.length>600)){
+    status.textContent='送信できるのは150件まで、予定名は600文字までです。予定を分けるか、カレンダーファイルを保存してください。';
+    return;
+  }
+  const button=$('habitEmailButton');
+  if(button)button.disabled=true;
+  habitMailBusy=true;
+  status.textContent='カレンダーファイルを送信しています。';
+  try{
+    try{await ensureSession();}
+    catch{throw Error('メール送信には再ログインが必要です。');}
+    const payload=JSON.stringify({events:events.map(({date,id,t})=>({date,id,t}))});
+    if(new TextEncoder().encode(payload).length>256*1024)throw Error('一度に送る予定を減らしてください。');
+    const response=await fetch(prodURL+'/functions/v1/send-golf-calendar',{
+      method:'POST',
+      headers:{apikey:cfg.pub,Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},
+      body:payload,signal:AbortSignal.timeout(25000)
+    });
+    if(!response.ok){
+      const messages={
+        401:'再ログインしてからメール送信してください。',
+        403:'ログイン用メールの確認状態と送信先設定を確認してください。',
+        404:'メール送信機能は準備中です。',
+        429:'送信が混み合っています。少し時間を置いてからお試しください。',
+        503:'メール送信機能の初期設定が必要です。'
+      };
+      throw Error(messages[response.status]||'送信結果を確認できませんでした。メールを確認してから、必要に応じてもう一度お試しください。');
+    }
+    const result=await response.json();
+    if(!Number.isInteger(result.count)||result.count<1)throw Error('送信結果を確認できませんでした。');
+    const target=$('habitMailStatus')||status;
+    target.textContent=`${result.count}件の予定を添付したメールを送信サービスが受け付けました。`;
+  }catch(error){
+    const target=$('habitMailStatus')||status;
+    target.textContent=error.name==='TimeoutError'||error instanceof TypeError
+      ? '送信結果を確認できませんでした。メールを確認してから、必要に応じてもう一度お試しください。'
+      : error.message;
+  }finally{
+    habitMailBusy=false;
+    const current=$('habitEmailButton')||button;
+    if(current)current.disabled=false;
+  }
+}
+
+
+function habitPanel48(){
+  const events=calendarCandidates48(),notice=habitNotice48;
+  habitNotice48='';
+  return panel('週間計画とスケジュール',(notice?`<p role="status">${esc(notice)}</p>`:'')+
+    `<details><summary>週間計画を取り込む</summary>
+      <p>ChatGPTの計画JSON、または日付見出し（YYYY-MM-DD）と1行1項目の計画を貼り付けます。日別メニューに反映します。</p>
+      ${area('habitPlanInput','取り込む週間計画')}
+      ${btn('変更内容を確認','previewHabit48()')}<div id="habitPlanResult" aria-live="polite"></div></details>
+    <p id="habitMailStatus" role="status"></p><details><summary>表示中の週をカレンダーに書き出す</summary>
+      <p>今日以降の計画から予定を選びます。先頭が「18:00 練習」のような項目は指定時刻、時刻がない項目は終日予定です。</p>
+      ${events.length?`<label class="task"><input type="checkbox" onchange="document.querySelectorAll('#habitCalendarRows input').forEach(input=>input.checked=this.checked)">表示中の予定を一括選択</label><div id="habitCalendarRows">${events.map(event=>
+        `<label class="task"><input type="checkbox" value="${esc(eventKey48(event))}"><span>${esc(event.date.slice(5))} · ${esc(event.t)}</span></label>`
+      ).join('')}</div><button id="habitCalendarButton" class="primary" onclick="exportHabit48()">カレンダーファイルを保存</button>
+      ${productionLocation()?'<button id="habitEmailButton" class="primary" onclick="sendHabitCalendar(selectedCalendarEvents())">選んだ予定をメール送信</button>':''}
+      <p id="habitCalendarStatus" role="status"></p><p>保存した .ics をAppleカレンダーなどで読み込みます。計画を変えた場合は、カレンダーに登録した予定も確認してください。</p>`
+      :'<p>書き出せる予定がありません。今後の日別メニューを保存するか、週間計画を取り込んでください。</p>'}</details>`);
+}
+
+
 planReview=function(){
   const dates=week48();
   if(!dates.includes(selected))selected=dates[0];
   const actualDays=dates.filter(d=>['練習','パター','筋トレ','ラウンド'].some(k=>actual48(d)[k])).length;
-  return panel('週間トレーニング',`<div class="actions48">${btn('前週','weekOffset--;render()')}<strong>${dates[0].slice(5)}〜${dates[6].slice(5)}</strong>${btn('翌週','weekOffset++;render()')}${btn('今週','weekOffset=0;selected=today();render()')}</div>
+  return habitPanel48()+panel('週間トレーニング',`<div class="actions48">${btn('前週','weekOffset--;render()')}<strong>${dates[0].slice(5)}〜${dates[6].slice(5)}</strong>${btn('翌週','weekOffset++;render()')}${btn('今週','weekOffset=0;selected=today();render()')}</div>
     <div class="week46">${dates.map((d,i)=>`<button class="${d===selected?'active':''}" onclick="selected='${d}';render()"><small>${'月火水木金土日'[i]}</small><strong>${d.slice(8)}</strong></button>`).join('')}</div>
     <p>実施日数 ${actualDays}日 ／ メニュー達成率 ${achievement48(dates.flatMap(menuRows48))}</p><h3>${selected} のメニュー</h3>`+
     menu48(selected)+`<details><summary>計画を編集</summary>${area('calendarEdit','1行につき1項目',s.daily[selected]??tasks(selected).join('\n'))}${btn('日別計画を保存','editPlan47()')}</details>`+
@@ -829,7 +1050,7 @@ function reportInfo48(){
 }
 makeReport=function(){
   const date=today(),d=reportInfo48();
-  $('report').value=`ゴルフ管理 Ver.4.8 ${date} ${mode4}\n${JSON.stringify(d)}\n短い評価と次に行うことを日本語で伝え、取り込み用のJSONを1個返してください。必須 coach: {date:"${date}",mode:"${mode4}",title:"短い評価",message:"具体的な助言",actions:["次の行動"]}。任意: days（日付→メニュー配列）、condition（date,period,fatigue,pain,note）、health（日付→朝/夜→実測値）、focus、focusCards（titleとcue、最大3件）、issues（title,date,status,cue,note。任意でcriterion,checked,nextCheck,video）、roundReviews（roundId,date,summary,causes,actions）、months（month,summary,actions）。実績・数値は確認できたものだけ。保存済みの練習実績は繰り返さないでください。`;
+  $('report').value=`ゴルフ管理 Ver.4.8.2 ${date} ${mode4}\n${JSON.stringify(d)}\n短い評価と次に行うことを日本語で伝え、取り込み用のJSONを1個返してください。必須 coach: {date:"${date}",mode:"${mode4}",title:"短い評価",message:"具体的な助言",actions:["次の行動"]}。任意: days（日付→メニュー配列）、condition（date,period,fatigue,pain,note）、health（日付→朝/夜→実測値）、focus、focusCards（titleとcue、最大3件）、issues（title,date,status,cue,note。任意でcriterion,checked,nextCheck,video）、roundReviews（roundId,date,summary,causes,actions）、months（month,summary,actions）。実績・数値は確認できたものだけ。保存済みの練習実績は繰り返さないでください。`;
 };
 function prepareReport48(){
   try{makeReport();$('reportDetails').open=true;stashDraft47();}
@@ -991,7 +1212,7 @@ render=function(){
   if(!unlocked)return;
   const main=$('main');
   if(tab===5)main.innerHTML=roundScreen48();
-  if(tab===6)main.insertAdjacentHTML('beforeend',panel('使い方 · Ver.4.8',
+  if(tab===6)main.insertAdjacentHTML('beforeend',panel('使い方 · Ver.4.8.2',
     `<details><summary>記録とメニューの違い</summary><p>実績を保存すると当日の実施日数に反映します。各メニューは実施した項目だけ状態を変更できます。</p></details>
     <details><summary>クラブと測定値</summary><p>基準キャリーはクラブ登録時の目安です。実測キャリーは番手と設定を確認したCSVの記録から求めます。</p></details>`+
     btn('ラウンド予定・結果','go(5)')+btn('パター練習記録','go(4)')));
